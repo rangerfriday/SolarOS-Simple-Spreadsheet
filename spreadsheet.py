@@ -4,6 +4,15 @@
 import sys
 import solaros
 import gc
+try:
+    import math
+except ImportError:
+    math = None
+try:
+    import random
+except ImportError:
+    random = None
+
 
 
 from solaros import tui
@@ -357,6 +366,8 @@ def wildcard_match(text, pattern):
 def pure_sqrt(x):
     if x < 0:
         return None
+    if math is not None:
+        return math.sqrt(x)
     if x == 0:
         return 0.0
     guess = x / 2.0 if x > 1 else 1.0
@@ -366,6 +377,144 @@ def pure_sqrt(x):
             return next_g
         guess = next_g
     return guess
+
+LN2 = 0.6931471805599453
+LN10 = 2.302585092994046
+
+
+def pure_exp(x):
+    """e**x without the math module. Returns None on overflow."""
+    if x > 700:
+        return None
+    k = 0
+    while abs(x) > 0.5:
+        x = x / 2.0
+        k += 1
+    term = 1.0
+    total = 1.0
+    for n in range(1, 25):
+        term = term * x / n
+        total += term
+    for _ in range(k):
+        total = total * total
+    return total
+
+
+def pure_ln(x):
+    """Natural log without the math module. Returns None if x <= 0."""
+    if x <= 0:
+        return None
+    k = 0
+    while x > 1.5:
+        x = x / 2.0
+        k += 1
+    while x < 0.75:
+        x = x * 2.0
+        k -= 1
+    y = (x - 1.0) / (x + 1.0)
+    y2 = y * y
+    term = y
+    total = 0.0
+    for n in range(1, 60, 2):
+        total += term / n
+        term = term * y2
+    return 2.0 * total + k * LN2
+
+
+def floor_int(x):
+    i = int(x)
+    return i - 1 if (x < 0 and x != i) else i
+
+
+def round_dir(v, digits, up):
+    """Rounds away from zero (up=True) or toward zero (up=False) at 'digits' places."""
+    f = 10.0 ** digits
+    x = round(abs(v) * f, 6)
+    i = int(x)
+    if up and x != i:
+        i += 1
+    res = i / f
+    return -res if v < 0 else res
+
+
+# One-argument functions that map straight onto the math module (Excel name -> math name)
+MATH_FUNC_MAP = {
+    "SIN": "sin", "COS": "cos", "TAN": "tan",
+    "ASIN": "asin", "ACOS": "acos", "ATAN": "atan",
+    "SINH": "sinh", "COSH": "cosh", "TANH": "tanh",
+    "ASINH": "asinh", "ACOSH": "acosh", "ATANH": "atanh",
+    "DEGREES": "degrees", "RADIANS": "radians",
+    "GAMMA": "gamma", "GAMMALN": "lgamma",
+    "ERF": "erf", "ERFC": "erfc",
+}
+MATH_FUNC_NAMES = tuple(MATH_FUNC_MAP.keys())
+
+
+def _clean(x):
+    """Removes float noise: values within 1e-12 of an integer snap to it, everything else is untouched."""
+    if abs(x) < 1e9:
+        r = round(x)
+        if abs(x - r) < 1e-12 * max(1.0, abs(x)):
+            return float(r)
+    return x
+
+
+def _finite(x):
+    """False for inf/nan (nan fails every comparison)."""
+    return abs(x) < 1e300
+
+
+def _exp(x):
+    if math is not None:
+        try:
+            return math.exp(x)
+        except Exception:
+            return None
+    return pure_exp(x)
+
+
+def _ln(x):
+    if x <= 0:
+        return None
+    if math is not None:
+        return math.log(x)
+    return pure_ln(x)
+
+
+def _rand():
+    """Uniform float in [0, 1), or None if the random module is missing."""
+    if random is None:
+        return None
+    if hasattr(random, "random"):
+        return random.random()
+    return random.getrandbits(24) / 16777216.0
+
+
+def called_funcs(expr):
+    """Set of upper-case names used as NAME( outside double quotes. Lets the evaluator
+    skip every function that is not actually in the formula."""
+    names = set()
+    i = 0
+    n = len(expr)
+    in_q = False
+    while i < n:
+        ch = expr[i]
+        if ch == '"':
+            in_q = not in_q
+            i += 1
+        elif in_q:
+            i += 1
+        elif is_alpha(ch):
+            j = i
+            while j < n and (is_alnum(expr[j]) or expr[j] in "._"):
+                j += 1
+            if j < n and expr[j] == "(":
+                names.add(expr[i:j].upper())
+            i = j
+        else:
+            i += 1
+    return names
+
 
 class Spreadsheet:
     SCREEN_HEIGHT, SCREEN_WIDTH = tui.size()
@@ -444,6 +593,7 @@ class Spreadsheet:
                 padd=self.SCREEN_WIDTH-len(line)
                 tui.addstr(scy,len(line)," "*padd)
                 scy += 1
+            tui.refresh()
 
     def read_byte(self):
         ch = tui.getch(88000)
@@ -901,6 +1051,814 @@ class Spreadsheet:
                 return "#N/A"
             return self.eval_cell(best_r, target_c, visited)
 
+    # --- Additional Spreadsheet Functions (added) ---
+    def _is_num(self, v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    def _is_err(self, v):
+        return isinstance(v, str) and v.startswith("#")
+
+    def _to_text(self, v):
+        if isinstance(v, bool):
+            return "TRUE" if v else "FALSE"
+        return str(v)
+
+    def _loose_equal(self, a, b):
+        if isinstance(a, str) and isinstance(b, str):
+            return a.lower() == b.lower()
+        return a == b
+
+    def _flat_values(self, args, visited):
+        """Evaluates args, expanding ranges. Returns a list, or an error string."""
+        vals = []
+        for part in args:
+            if ":" in part and "(" not in part and '"' not in part:
+                b = self.parse_range_bounds(part)
+                if not b:
+                    return "#REF!"
+                for r in range(b[0], b[2] + 1):
+                    for c in range(b[1], b[3] + 1):
+                        vals.append(self.eval_cell(r, c, visited))
+            else:
+                vals.append(self.eval_expr(part, visited))
+        return vals
+
+    def _scalar_nums(self, args, visited):
+        """Evaluates each arg to a number (blank = 0). Returns a list, or an error string."""
+        out = []
+        for a in args:
+            v = self.eval_expr(a, visited)
+            if self._is_err(v):
+                return v
+            if v == "":
+                v = 0
+            if not self._is_num(v):
+                return "#VALUE!"
+            out.append(v)
+        return out
+
+    def eval_lazy_func(self, fn, inner_str, visited):
+        """Error-aware / lazy functions. Run before IF so nested errors can be caught."""
+        args = split_args(inner_str)
+
+        if fn in ("IFERROR", "IFNA"):
+            if len(args) != 2:
+                return "#VALUE!"
+            v = self.eval_expr(args[0], visited)
+            bad = self._is_err(v) if fn == "IFERROR" else (v == "#N/A")
+            return self.eval_expr(args[1], visited) if bad else v
+
+        if fn in ("ISERROR", "ISERR", "ISNA", "ISNUMBER", "ISTEXT", "ISBLANK",
+                  "ISLOGICAL", "ISEVEN", "ISODD"):
+            if len(args) != 1:
+                return "#VALUE!"
+            if fn == "ISBLANK":
+                ref = parse_cell_ref(args[0])
+                if ref is None:
+                    return False
+                return self.cells.get(ref, "") == ""
+            v = self.eval_expr(args[0], visited)
+            if fn == "ISERROR":
+                return self._is_err(v)
+            if fn == "ISERR":
+                return self._is_err(v) and v != "#N/A"
+            if fn == "ISNA":
+                return v == "#N/A"
+            if fn == "ISNUMBER":
+                return self._is_num(v)
+            if fn == "ISTEXT":
+                return isinstance(v, str) and not self._is_err(v) and v != ""
+            if fn == "ISLOGICAL":
+                return isinstance(v, bool)
+            if self._is_err(v):
+                return v
+            if not self._is_num(v):
+                return "#VALUE!"
+            odd = (int(v) % 2) != 0
+            return odd if fn == "ISODD" else (not odd)
+
+        if fn == "IFS":
+            if len(args) < 2 or len(args) % 2:
+                return "#VALUE!"
+            for i in range(0, len(args), 2):
+                cond = self.eval_condition(args[i], visited)
+                if self._is_err(cond):
+                    return cond
+                if cond:
+                    return self.eval_expr(args[i + 1], visited)
+            return "#N/A"
+
+        if fn == "SWITCH":
+            if len(args) < 3:
+                return "#VALUE!"
+            key = self.eval_expr(args[0], visited)
+            if self._is_err(key):
+                return key
+            has_default = (len(args) % 2 == 0)
+            end = len(args) - 1 if has_default else len(args)
+            for i in range(1, end, 2):
+                cand = self.eval_expr(args[i], visited)
+                if self._loose_equal(key, cand):
+                    return self.eval_expr(args[i + 1], visited)
+            if has_default:
+                return self.eval_expr(args[-1], visited)
+            return "#N/A"
+
+        if fn == "CHOOSE":
+            if len(args) < 2:
+                return "#VALUE!"
+            idx = self.eval_expr(args[0], visited)
+            if self._is_err(idx):
+                return idx
+            if not self._is_num(idx):
+                return "#VALUE!"
+            i = int(idx)
+            if i < 1 or i >= len(args):
+                return "#VALUE!"
+            return self.eval_expr(args[i], visited)
+
+        if fn == "XOR":
+            if not args:
+                return "#VALUE!"
+            cnt = 0
+            for a in args:
+                r = self.eval_condition(a, visited)
+                if self._is_err(r):
+                    return r
+                if r:
+                    cnt += 1
+            return (cnt % 2) == 1
+
+        return "#ERR!"
+
+    def eval_math_ext(self, fn, inner_str, visited):
+        args = split_args(inner_str)
+        if fn == "PI":
+            if args:
+                return "#VALUE!"
+            return 3.141592653589793
+
+        if fn == "RAND":
+            if args:
+                return "#VALUE!"
+            r = _rand()
+            return "#NAME?" if r is None else r
+
+        if fn in ("NORM.S.DIST", "NORM.DIST"):
+            need = 2 if fn == "NORM.S.DIST" else 4
+            if len(args) != need:
+                return "#VALUE!"
+            vals = self._scalar_nums(args[:-1], visited)
+            if isinstance(vals, str):
+                return vals
+            cum = self.eval_expr(args[-1], visited)
+            if self._is_err(cum):
+                return cum
+            cum = (cum.upper() == "TRUE") if isinstance(cum, str) else bool(cum)
+            if fn == "NORM.S.DIST":
+                x, mu, sd = vals[0], 0, 1
+            else:
+                x, mu, sd = vals
+            if sd <= 0:
+                return "#NUM!"
+            z = (x - mu) / sd
+            if cum:
+                if math is None or not hasattr(math, "erf"):
+                    return "#NAME?"
+                res = 0.5 * (1.0 + math.erf(z / 1.4142135623730951))
+            else:
+                e = _exp(-0.5 * z * z)
+                if e is None:
+                    return "#NAME?"
+                res = e / (2.5066282746310002 * sd)
+            return _clean(res)
+
+        nums = self._scalar_nums(args, visited)
+        if isinstance(nums, str):
+            return nums
+        n = len(nums)
+
+        if fn in MATH_FUNC_MAP:
+            if n != 1:
+                return "#VALUE!"
+            f = getattr(math, MATH_FUNC_MAP[fn], None) if math is not None else None
+            if f is None:
+                return "#NAME?"
+            try:
+                res = f(nums[0])
+            except Exception:
+                return "#NUM!"
+            if not _finite(res):
+                return "#NUM!"
+            return _clean(res)
+
+        if fn == "ATAN2":
+            if n != 2:
+                return "#VALUE!"
+            if nums[0] == 0 and nums[1] == 0:
+                return "#DIV/0!"
+            if math is None:
+                return "#NAME?"
+            return _clean(math.atan2(nums[1], nums[0]))
+
+        if fn in ("COMBIN", "PERMUT"):
+            if n != 2:
+                return "#VALUE!"
+            nn = int(nums[0])
+            kk = int(nums[1])
+            if nn < 0 or kk < 0 or kk > nn:
+                return "#NUM!"
+            if fn == "COMBIN":
+                kk = min(kk, nn - kk)
+            res = 1.0
+            for i in range(1, kk + 1):
+                if fn == "COMBIN":
+                    res = res * (nn - kk + i) / i
+                else:
+                    res = res * (nn - i + 1)
+            if not _finite(res):
+                return "#NUM!"
+            return round(res, 6)
+
+        if fn == "RANDBETWEEN":
+            if n != 2:
+                return "#VALUE!"
+            lo = -floor_int(-nums[0])
+            hi = floor_int(nums[1])
+            if lo > hi:
+                return "#NUM!"
+            r = _rand()
+            if r is None:
+                return "#NAME?"
+            return lo + int(r * (hi - lo + 1))
+
+        if fn in ("SIGN", "EXP", "LN", "LOG10", "FACT"):
+            if n != 1:
+                return "#VALUE!"
+            v = nums[0]
+            if fn == "SIGN":
+                return 1 if v > 0 else (-1 if v < 0 else 0)
+            if fn == "EXP":
+                res = _exp(v)
+                return "#NUM!" if (res is None or not _finite(res)) else res
+            if fn in ("LN", "LOG10"):
+                res = _ln(v)
+                if res is None:
+                    return "#NUM!"
+                return _clean(res if fn == "LN" else res / LN10)
+            iv = int(v)
+            if iv < 0 or iv > 170:
+                return "#NUM!"
+            res = 1.0
+            for k in range(2, iv + 1):
+                res *= k
+            return res
+
+        if fn == "LOG":
+            if n < 1 or n > 2:
+                return "#VALUE!"
+            base = nums[1] if n == 2 else 10
+            lx = _ln(nums[0])
+            lb = _ln(base)
+            if lx is None or lb is None:
+                return "#NUM!"
+            if lb == 0:
+                return "#DIV/0!"
+            return _clean(lx / lb)
+
+        if fn == "POWER":
+            if n != 2:
+                return "#VALUE!"
+            a, b = nums
+            if a == 0 and b == 0:
+                return "#NUM!"
+            if a == 0 and b < 0:
+                return "#DIV/0!"
+            if a < 0 and b != int(b):
+                return "#NUM!"
+            try:
+                res = float(a) ** b
+            except Exception:
+                return "#NUM!"
+            if res > 1e300 or res < -1e300:
+                return "#NUM!"
+            return res
+
+        if fn in ("CEILING", "FLOOR"):
+            if n < 1 or n > 2:
+                return "#VALUE!"
+            sig = nums[1] if n == 2 else 1
+            if sig == 0:
+                return 0
+            q = round(nums[0] / sig, 9)
+            if fn == "FLOOR":
+                return floor_int(q) * sig
+            return -floor_int(-q) * sig
+
+        if fn in ("ROUNDUP", "ROUNDDOWN", "TRUNC"):
+            if n < 1 or n > 2:
+                return "#VALUE!"
+            digits = int(nums[1]) if n == 2 else 0
+            res = round_dir(nums[0], digits, fn == "ROUNDUP")
+            return round(res, digits) if digits > 0 else int(round(res))
+
+        if fn == "QUOTIENT":
+            if n != 2:
+                return "#VALUE!"
+            if nums[1] == 0:
+                return "#DIV/0!"
+            return int(nums[0] / nums[1])
+
+        if fn in ("GCD", "LCM"):
+            if n < 1:
+                return "#VALUE!"
+            res = None
+            for v in nums:
+                iv = int(v)
+                if iv < 0:
+                    return "#NUM!"
+                if res is None:
+                    res = iv
+                    continue
+                a, b = res, iv
+                while b:
+                    a, b = b, a % b
+                if fn == "GCD":
+                    res = a
+                else:
+                    res = 0 if (res == 0 or iv == 0) else (res // a) * iv
+            return res
+
+        return "#ERR!"
+
+    def eval_stat_func(self, fn, inner_str, visited):
+        args = split_args(inner_str)
+        if not args:
+            return "#VALUE!"
+
+        if fn == "SUMPRODUCT":
+            arrays = []
+            for a in args:
+                vals = self._flat_values([a], visited)
+                if isinstance(vals, str):
+                    return vals
+                arrays.append(vals)
+            size = len(arrays[0])
+            for arr in arrays:
+                if len(arr) != size:
+                    return "#VALUE!"
+            total = 0
+            for i in range(size):
+                p = 1
+                for arr in arrays:
+                    v = arr[i]
+                    if self._is_err(v):
+                        return v
+                    p = p * (v if self._is_num(v) else 0)
+                total += p
+            return total
+
+        if fn in ("LARGE", "SMALL", "RANK"):
+            if fn == "RANK":
+                if len(args) < 2 or len(args) > 3:
+                    return "#VALUE!"
+                rng_arg, x_arg = args[1], args[0]
+            else:
+                if len(args) != 2:
+                    return "#VALUE!"
+                rng_arg, x_arg = args[0], args[1]
+            vals = self._flat_values([rng_arg], visited)
+            if isinstance(vals, str):
+                return vals
+            nums = sorted([v for v in vals if self._is_num(v)])
+            x = self.eval_expr(x_arg, visited)
+            if self._is_err(x):
+                return x
+            if not self._is_num(x):
+                return "#VALUE!"
+            if fn == "RANK":
+                if x not in nums:
+                    return "#N/A"
+                asc = False
+                if len(args) == 3:
+                    o = self.eval_expr(args[2], visited)
+                    asc = self._is_num(o) and o != 0
+                rank = 1
+                for v in nums:
+                    if (asc and v < x) or ((not asc) and v > x):
+                        rank += 1
+                return rank
+            k = int(x)
+            if k < 1 or k > len(nums):
+                return "#NUM!"
+            return nums[k - 1] if fn == "SMALL" else nums[len(nums) - k]
+
+        vals = self._flat_values(args, visited)
+        if isinstance(vals, str):
+            return vals
+        if fn == "COUNTA":
+            return len([v for v in vals if v != ""])
+        if fn == "COUNTBLANK":
+            return len([v for v in vals if v == ""])
+        for v in vals:
+            if self._is_err(v):
+                return v
+        nums = [v for v in vals if self._is_num(v)]
+
+        if fn == "PRODUCT":
+            if not nums:
+                return 0
+            p = 1
+            for v in nums:
+                p *= v
+            return p
+
+        if fn == "MEDIAN":
+            if not nums:
+                return "#NUM!"
+            nums.sort()
+            m = len(nums) // 2
+            if len(nums) % 2:
+                return nums[m]
+            return (nums[m - 1] + nums[m]) / 2
+
+        # STDEV, STDEVP, VAR, VARP
+        cnt = len(nums)
+        sample = fn in ("STDEV", "VAR")
+        if cnt < (2 if sample else 1):
+            return "#DIV/0!"
+        mean = sum(nums) / cnt
+        ss = 0
+        for v in nums:
+            ss += (v - mean) * (v - mean)
+        var = ss / (cnt - 1 if sample else cnt)
+        if fn in ("VAR", "VARP"):
+            return var
+        return pure_sqrt(var)
+
+    def eval_cond_agg_ext(self, fn, inner_str, visited):
+        args = split_args(inner_str)
+
+        if fn == "AVERAGEIF":
+            if len(args) < 2 or len(args) > 3:
+                return "#VALUE!"
+            bounds = self.parse_range_bounds(args[0])
+            if not bounds:
+                return "#REF!"
+            crit = self.eval_expr(args[1], visited)
+            r1, c1, r2, c2 = bounds
+            if len(args) == 3:
+                sb = self.parse_range_bounds(args[2])
+                if not sb:
+                    return "#REF!"
+                sr1, sc1 = sb[0], sb[1]
+            else:
+                sr1, sc1 = r1, c1
+            total = 0
+            cnt = 0
+            for dr in range(r2 - r1 + 1):
+                for dc in range(c2 - c1 + 1):
+                    val = self.eval_cell(r1 + dr, c1 + dc, visited)
+                    if self.matches_criteria(val, crit):
+                        sval = self.eval_cell(sr1 + dr, sc1 + dc, visited)
+                        if self._is_num(sval):
+                            total += sval
+                            cnt += 1
+            if cnt == 0:
+                return "#DIV/0!"
+            return total / cnt
+
+        # COUNTIFS(range1, crit1, ...) / SUMIFS(sum_range, range1, crit1, ...)
+        if fn == "COUNTIFS":
+            if len(args) < 2 or len(args) % 2:
+                return "#VALUE!"
+            sum_arg = None
+            pairs = args
+        else:
+            if len(args) < 3 or len(args) % 2 == 0:
+                return "#VALUE!"
+            sum_arg = args[0]
+            pairs = args[1:]
+
+        crit_sets = []
+        for i in range(0, len(pairs), 2):
+            b = self.parse_range_bounds(pairs[i])
+            if not b:
+                return "#REF!"
+            crit_sets.append((b, self.eval_expr(pairs[i + 1], visited)))
+        h = crit_sets[0][0][2] - crit_sets[0][0][0]
+        w = crit_sets[0][0][3] - crit_sets[0][0][1]
+        for b, _ in crit_sets:
+            if (b[2] - b[0]) != h or (b[3] - b[1]) != w:
+                return "#VALUE!"
+        sb = None
+        if sum_arg is not None:
+            sb = self.parse_range_bounds(sum_arg)
+            if not sb:
+                return "#REF!"
+            if (sb[2] - sb[0]) != h or (sb[3] - sb[1]) != w:
+                return "#VALUE!"
+
+        total = 0
+        for dr in range(h + 1):
+            for dc in range(w + 1):
+                ok = True
+                for b, crit in crit_sets:
+                    if not self.matches_criteria(self.eval_cell(b[0] + dr, b[1] + dc, visited), crit):
+                        ok = False
+                        break
+                if ok:
+                    if sb is None:
+                        total += 1
+                    else:
+                        sv = self.eval_cell(sb[0] + dr, sb[1] + dc, visited)
+                        if self._is_num(sv):
+                            total += sv
+        return total
+
+    def eval_text_ext(self, fn, inner_str, visited):
+        args = split_args(inner_str)
+
+        if fn in ("CONCAT", "CONCATENATE"):
+            if not args:
+                return "#VALUE!"
+            vals = self._flat_values(args, visited)
+            if isinstance(vals, str):
+                return vals
+            out = []
+            for v in vals:
+                if self._is_err(v):
+                    return v
+                out.append(self._to_text(v))
+            return "".join(out)
+
+        if fn == "TEXTJOIN":
+            if len(args) < 3:
+                return "#VALUE!"
+            d = self.eval_expr(args[0], visited)
+            ign = self.eval_expr(args[1], visited)
+            if self._is_err(d):
+                return d
+            if self._is_err(ign):
+                return ign
+            vals = self._flat_values(args[2:], visited)
+            if isinstance(vals, str):
+                return vals
+            parts = []
+            for v in vals:
+                if self._is_err(v):
+                    return v
+                if ign and v == "":
+                    continue
+                parts.append(self._to_text(v))
+            return self._to_text(d).join(parts)
+
+        if fn in ("FIND", "SEARCH"):
+            if len(args) < 2 or len(args) > 3:
+                return "#VALUE!"
+            f = self.eval_expr(args[0], visited)
+            s = self.eval_expr(args[1], visited)
+            if self._is_err(f):
+                return f
+            if self._is_err(s):
+                return s
+            start = 1
+            if len(args) == 3:
+                sv = self.eval_expr(args[2], visited)
+                if not self._is_num(sv):
+                    return "#VALUE!"
+                start = int(sv)
+            if start < 1:
+                return "#VALUE!"
+            f = self._to_text(f)
+            s = self._to_text(s)
+            if fn == "SEARCH":
+                f = f.lower()
+                s = s.lower()
+            idx = s.find(f, start - 1)
+            return "#VALUE!" if idx == -1 else idx + 1
+
+        if fn == "EXACT":
+            if len(args) != 2:
+                return "#VALUE!"
+            a = self.eval_expr(args[0], visited)
+            b = self.eval_expr(args[1], visited)
+            if self._is_err(a):
+                return a
+            if self._is_err(b):
+                return b
+            return self._to_text(a) == self._to_text(b)
+
+        if fn == "REPT":
+            if len(args) != 2:
+                return "#VALUE!"
+            v = self.eval_expr(args[0], visited)
+            nv = self.eval_expr(args[1], visited)
+            if self._is_err(v):
+                return v
+            if self._is_err(nv):
+                return nv
+            if not self._is_num(nv):
+                return "#VALUE!"
+            cnt = int(nv)
+            s = self._to_text(v)
+            if cnt < 0 or len(s) * cnt > 2000:
+                return "#VALUE!"
+            return s * cnt
+
+        if fn in ("PROPER", "CODE", "VALUE", "CHAR"):
+            if len(args) != 1:
+                return "#VALUE!"
+            v = self.eval_expr(args[0], visited)
+            if self._is_err(v):
+                return v
+            if fn == "CHAR":
+                if not self._is_num(v) or int(v) < 1 or int(v) > 255:
+                    return "#VALUE!"
+                return chr(int(v))
+            if fn == "PROPER":
+                out = []
+                new_word = True
+                for ch in self._to_text(v):
+                    if is_alpha(ch):
+                        out.append(ch.upper() if new_word else ch.lower())
+                        new_word = False
+                    else:
+                        out.append(ch)
+                        new_word = True
+                return "".join(out)
+            if fn == "CODE":
+                s = self._to_text(v)
+                if not s:
+                    return "#VALUE!"
+                return ord(s[0])
+            # VALUE
+            if self._is_num(v):
+                return v
+            s = trim_spaces(self._to_text(v))
+            if s == "":
+                return 0
+            has_digit = False
+            for ch in s:
+                if is_digit(ch):
+                    has_digit = True
+            if not has_digit or "_" in s:
+                return "#VALUE!"
+            try:
+                return int(s)
+            except ValueError:
+                pass
+            try:
+                return float(s)
+            except ValueError:
+                return "#VALUE!"
+
+        return "#ERR!"
+
+    def eval_lookup_ext(self, fn, inner_str, visited):
+        args = split_args(inner_str)
+
+        if fn in ("ROW", "COLUMN"):
+            if len(args) != 1:
+                return "#VALUE!"
+            ref = parse_cell_ref(args[0].split(":")[0])
+            if ref is None:
+                return "#REF!"
+            return ref[0] + 1 if fn == "ROW" else ref[1] + 1
+
+        if fn in ("ROWS", "COLUMNS"):
+            if len(args) != 1:
+                return "#VALUE!"
+            b = self.parse_range_bounds(args[0])
+            if not b:
+                return "#REF!"
+            return (b[2] - b[0] + 1) if fn == "ROWS" else (b[3] - b[1] + 1)
+
+        if fn == "INDEX":
+            if len(args) < 2 or len(args) > 3:
+                return "#VALUE!"
+            b = self.parse_range_bounds(args[0])
+            if not b:
+                return "#REF!"
+            rv = self.eval_expr(args[1], visited)
+            if self._is_err(rv):
+                return rv
+            if not self._is_num(rv):
+                return "#VALUE!"
+            ri = int(rv)
+            ci = 1
+            if len(args) == 3:
+                cv = self.eval_expr(args[2], visited)
+                if self._is_err(cv):
+                    return cv
+                if not self._is_num(cv):
+                    return "#VALUE!"
+                ci = int(cv)
+            r1, c1, r2, c2 = b
+            h = r2 - r1 + 1
+            w = c2 - c1 + 1
+            if len(args) == 2:
+                if w == 1:
+                    ci = 1
+                elif h == 1:
+                    ci = ri
+                    ri = 1
+                else:
+                    return "#REF!"
+            if ri < 1 or ci < 1 or ri > h or ci > w:
+                return "#REF!"
+            return self.eval_cell(r1 + ri - 1, c1 + ci - 1, visited)
+
+        if fn == "MATCH":
+            if len(args) < 2 or len(args) > 3:
+                return "#VALUE!"
+            key = self.eval_expr(args[0], visited)
+            if self._is_err(key):
+                return key
+            b = self.parse_range_bounds(args[1])
+            if not b:
+                return "#REF!"
+            r1, c1, r2, c2 = b
+            if r1 != r2 and c1 != c2:
+                return "#N/A"
+            mtype = 1
+            if len(args) == 3:
+                mv = self.eval_expr(args[2], visited)
+                if not self._is_num(mv):
+                    return "#VALUE!"
+                mtype = int(mv)
+            cells = []
+            for r in range(r1, r2 + 1):
+                for c in range(c1, c2 + 1):
+                    cells.append(self.eval_cell(r, c, visited))
+            best = None
+            best_val = None
+            for i in range(len(cells)):
+                cv = cells[i]
+                if mtype == 0:
+                    if isinstance(key, str) and isinstance(cv, str):
+                        if wildcard_match(cv, key):
+                            return i + 1
+                    elif cv == key:
+                        return i + 1
+                else:
+                    if cv == "":
+                        continue
+                    try:
+                        if mtype > 0 and cv <= key and (best is None or cv >= best_val):
+                            best = i + 1
+                            best_val = cv
+                        elif mtype < 0 and cv >= key and (best is None or cv <= best_val):
+                            best = i + 1
+                            best_val = cv
+                    except TypeError:
+                        continue
+            return "#N/A" if best is None else best
+
+        if fn == "HLOOKUP":
+            if len(args) < 3 or len(args) > 4:
+                return "#VALUE!"
+            key = self.eval_expr(args[0], visited)
+            if self._is_err(key):
+                return key
+            b = self.parse_range_bounds(args[1])
+            if not b:
+                return "#REF!"
+            rv = self.eval_expr(args[2], visited)
+            if not self._is_num(rv):
+                return "#VALUE!"
+            ri = int(rv)
+            r1, c1, r2, c2 = b
+            if ri < 1 or r1 + ri - 1 > r2:
+                return "#REF!"
+            approx = False
+            if len(args) == 4:
+                ap = self.eval_expr(args[3], visited)
+                approx = bool(ap) if not isinstance(ap, str) else (ap.upper() == "TRUE")
+            target_r = r1 + ri - 1
+            if not approx:
+                for c in range(c1, c2 + 1):
+                    cv = self.eval_cell(r1, c, visited)
+                    if isinstance(key, str) and isinstance(cv, str):
+                        if wildcard_match(cv, key):
+                            return self.eval_cell(target_r, c, visited)
+                    elif cv == key:
+                        return self.eval_cell(target_r, c, visited)
+                return "#N/A"
+            best_c = None
+            for c in range(c1, c2 + 1):
+                cv = self.eval_cell(r1, c, visited)
+                try:
+                    if cv <= key:
+                        best_c = c
+                except TypeError:
+                    continue
+            if best_c is None:
+                return "#N/A"
+            return self.eval_cell(target_r, best_c, visited)
+
+        return "#ERR!"
+
     def eval_condition(self, cond_expr, visited):
         split_res = split_top_level_op(cond_expr)
         if split_res is None:
@@ -997,6 +1955,19 @@ class Spreadsheet:
         except ValueError:
             pass
 
+        # 0. Added: error-aware / lazy functions (run before IF so nested errors can be caught)
+        present = called_funcs(expr) if "(" in expr else ()
+        if present:
+            for xfn in ("IFERROR", "IFNA", "IFS", "SWITCH", "CHOOSE", "XOR", "ISERROR", "ISERR",
+                        "ISNA", "ISNUMBER", "ISTEXT", "ISBLANK", "ISLOGICAL", "ISEVEN", "ISODD"):
+                if xfn not in present:
+                    continue
+                expr, done, val = self._substitute_func(
+                    expr, xfn, lambda inn, vis, f=xfn: self.eval_lazy_func(f, inn, vis), visited
+                )
+                if done:
+                    return val
+
         # 1. Conditional & Logical
         expr, done, val = self._substitute_func(expr, "IF", self.eval_if, visited)
         if done:
@@ -1037,6 +2008,29 @@ class Spreadsheet:
         expr, done, val = self._substitute_func(expr, "VLOOKUP", self.eval_vlookup, visited)
         if done:
             return val
+
+        # 4b. Added functions
+        if present:
+            for group, handler in (
+                (("PI", "RAND", "RANDBETWEEN", "SIGN", "EXP", "LN", "LOG10", "LOG", "FACT", "POWER",
+                  "CEILING", "FLOOR", "ROUNDUP", "ROUNDDOWN", "TRUNC", "QUOTIENT", "GCD", "LCM",
+                  "ATAN2", "COMBIN", "PERMUT", "NORM.S.DIST", "NORM.DIST") + MATH_FUNC_NAMES,
+                 self.eval_math_ext),
+                (("PRODUCT", "MEDIAN", "COUNTA", "COUNTBLANK", "LARGE", "SMALL", "RANK",
+                  "SUMPRODUCT", "STDEV", "STDEVP", "VAR", "VARP"), self.eval_stat_func),
+                (("AVERAGEIF", "COUNTIFS", "SUMIFS"), self.eval_cond_agg_ext),
+                (("CONCATENATE", "CONCAT", "TEXTJOIN", "FIND", "SEARCH", "EXACT", "PROPER",
+                  "REPT", "VALUE", "CHAR", "CODE"), self.eval_text_ext),
+                (("INDEX", "MATCH", "HLOOKUP", "ROW", "COLUMN", "ROWS", "COLUMNS"), self.eval_lookup_ext),
+            ):
+                for nfn in group:
+                    if nfn not in present:
+                        continue
+                    expr, done, val = self._substitute_func(
+                        expr, nfn, lambda inn, vis, f=nfn, h=handler: h(f, inn, vis), visited
+                    )
+                    if done:
+                        return val
 
         # 5. Range Aggregations
         for fn in ("SUM", "AVG", "AVERAGE", "MIN", "MAX", "COUNT"):
@@ -1543,8 +2537,8 @@ class Spreadsheet:
         while True:
             self.render()
             ch = self.read_byte()
-            if not ch:
-                break
+#            if not ch:
+#                break
             if ch == "\x10":
                 self.cur_r = max(0, self.cur_r - 1)
             if ch == "\x11":
